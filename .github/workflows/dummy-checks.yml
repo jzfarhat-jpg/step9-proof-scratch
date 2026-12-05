@@ -1,0 +1,11 @@
+# Scratch repo only. Dummy required checks named like production.
+name: dummy-checks
+on: [pull_request]
+permissions: { contents: read }
+jobs:
+  risk-check:
+    runs-on: ubuntu-latest
+    steps: [ { run: echo ok } ]
+  npm-test:
+    runs-on: ubuntu-latest
+    steps: [ { run: echo ok } ]
