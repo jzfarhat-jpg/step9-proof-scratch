@@ -1,0 +1,28 @@
+# Scratch repo only. Run FIRST, on a clean repo (no deploy-latch yet), after rules are imported. Own namespaces: wf-*.
+name: step9-github-token-proof
+on: workflow_dispatch
+permissions: { contents: write }
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Rows W1-W7
+        shell: bash
+        run: |
+          set -u
+          git config user.name wf-proof; git config user.email wf-proof@example.invalid
+          p(){ n=$1; e=$2; shift 2; if out=$(git push "$@" 2>&1); then r=ALLOWED
+               elif echo "$out" | grep -qE 'GH013|GH006'; then r="DENIED-RULE($(echo "$out" | grep -oE 'GH0(13|06)[^.]*' | head -1))"
+               else r=INCONCLUSIVE; fi; echo "RESULT $n expected=$e got=$r"
+               [ "$r" != INCONCLUSIVE ] || { echo "ABORT stopped at first INCONCLUSIVE ($n)"; exit 1; }; }
+          rc=0; git ls-remote --exit-code --tags origin refs/tags/deploy-latch >/dev/null 2>&1 || rc=$?
+          case $rc in 2) echo "READBACK latch absent (clean start)";; 0) echo "ABORT latch already exists; start state not clean"; exit 1;; *) echo "ABORT latch lookup failed (rc=$rc); state unknown"; exit 1;; esac
+          git tag deploy-latch HEAD;                    p W1 ALLOWED origin refs/tags/deploy-latch
+          git commit -q --allow-empty -m w2; git tag -f deploy-latch HEAD; p W2 ALLOWED -f origin refs/tags/deploy-latch
+          git tag owner-release-pr-next HEAD;           p W3 ALLOWED origin refs/tags/owner-release-pr-next   # scratch-only exclusion; bot also allowed; no prod proof
+          git tag owner-release-pr-wf HEAD;             p W4 DENIED-RULE origin refs/tags/owner-release-pr-wf
+          git tag wf-other-tag HEAD;                    p W5 DENIED-RULE origin refs/tags/wf-other-tag
+          p W6 DENIED-RULE origin HEAD:refs/heads/wf-other-branch
+          p W7 DENIED-RULE origin :refs/tags/deploy-latch    # github.token is not admin; L blocks deletion
