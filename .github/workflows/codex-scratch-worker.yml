@@ -1,0 +1,249 @@
+name: Codex scratch worker
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+concurrency:
+  group: codex-scratch-worker-pilot
+  cancel-in-progress: false
+
+jobs:
+  claim:
+    if: >-
+      github.repository_id == '1484137899' && github.run_attempt == '1' &&
+      github.event.issue.pull_request == null &&
+      contains(github.event.issue.labels.*.name, 'codex-task') &&
+      startsWith(github.event.comment.body, '/codex-run')
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      issues: write
+    outputs:
+      run_worker: ${{ steps.claim.outputs.run_worker }}
+      issue: ${{ steps.claim.outputs.issue }}
+      base_commit: ${{ steps.claim.outputs.base_commit }}
+      reference: ${{ steps.claim.outputs.reference }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: claim
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node .github/codex-worker/claim-dispatch.mjs .github/codex-worker/pilot.json
+
+  patch:
+    needs: claim
+    if: needs.claim.outputs.run_worker == 'true' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.evidence.outputs.artifact-id }}
+      artifact_digest: ${{ steps.evidence.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ needs.claim.outputs.base_commit }}
+          path: scratch
+          persist-credentials: false
+      - name: Prepare the verified synthetic task
+        id: prepare
+        run: |
+          test -d scratch/.git && test ! -L scratch/.git
+          test -f scratch/.git/config && test ! -L scratch/.git/config
+          config_sha256="$(/usr/bin/sha256sum -- scratch/.git/config)"
+          printf 'git_config_sha256=%s\n' "${config_sha256%% *}" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/codex-home" "$RUNNER_TEMP/evidence"
+          printf 'web_search = "disabled"\n' > "$RUNNER_TEMP/codex-home/config.toml"
+          node control/.github/codex-worker/validate-dispatch.mjs \
+            control/.github/codex-worker/pilot.json "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/dispatch.json"
+          node --input-type=module - "$RUNNER_TEMP" <<'NODE'
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import { join } from 'node:path';
+          const dir = process.argv[2];
+          const pilot = JSON.parse(readFileSync(join(dir, 'dispatch.json'), 'utf8'));
+          const prompt = [
+            'This is the single public synthetic scratch proof. The app is outside this task.',
+            `Write only ${pilot.outputPath}. Do not use network, external services, or other repositories.`,
+            'Return a short description. The workflow will collect the patch and validate the output.',
+            '', pilot.task, '',
+          ].join('\n');
+          writeFileSync(join(dir, 'scratch-prompt.md'), prompt);
+          NODE
+      - name: Produce a local scratch patch
+        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          prompt-file: ${{ runner.temp }}/scratch-prompt.md
+          working-directory: ${{ github.workspace }}/scratch
+          codex-home: ${{ runner.temp }}/codex-home
+          output-file: ${{ runner.temp }}/evidence/worker-output.txt
+          codex-version: '0.174.0'
+          permission-profile: ':workspace'
+          safety-strategy: drop-sudo
+          allow-users: ${{ github.actor }}
+          allow-bot-users: ${{ github.actor }}
+          allow-bots: 'false'
+          effort: low
+          codex-args: '["--ephemeral"]'
+      - name: Verify and stage the single synthetic patch
+        working-directory: scratch
+        shell: /usr/bin/env -u BASH_ENV /usr/bin/bash --noprofile --norc -e -o pipefail {0}
+        env:
+          EXPECTED_BASE: ${{ needs.claim.outputs.base_commit }}
+          EXPECTED_CONFIG_SHA256: ${{ steps.prepare.outputs.git_config_sha256 }}
+        run: |
+          test -d .git && test ! -L .git
+          test -f .git/config && test ! -L .git/config
+          config_sha256="$(/usr/bin/sha256sum -- .git/config)"
+          [[ "$EXPECTED_CONFIG_SHA256" =~ ^[0-9a-f]{64}$ && "${config_sha256%% *}" = "$EXPECTED_CONFIG_SHA256" ]]
+          git_safe() {
+            /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+              /usr/bin/git -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"
+          }
+          test "$(git_safe rev-parse HEAD)" = "$EXPECTED_BASE"
+          test "$(git_safe status --porcelain --untracked-files=all)" = '?? codex-worker-proof.txt'
+          test -f codex-worker-proof.txt && test ! -L codex-worker-proof.txt
+          test -s codex-worker-proof.txt && test "$(/usr/bin/wc -c < codex-worker-proof.txt)" -le 128
+          test -d "$RUNNER_TEMP/evidence" && test ! -L "$RUNNER_TEMP/evidence"
+          test -f "$RUNNER_TEMP/evidence/worker-output.txt" && test ! -L "$RUNNER_TEMP/evidence/worker-output.txt"
+          test ! -e "$RUNNER_TEMP/evidence/scratch.patch" && test ! -L "$RUNNER_TEMP/evidence/scratch.patch"
+          test ! -e "$RUNNER_TEMP/evidence/checks.txt" && test ! -L "$RUNNER_TEMP/evidence/checks.txt"
+          git_safe add -N -- codex-worker-proof.txt
+          git_safe --no-pager diff --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ \
+            -- codex-worker-proof.txt > "$RUNNER_TEMP/evidence/scratch.patch"
+          test -s "$RUNNER_TEMP/evidence/scratch.patch"
+          printf 'Synthetic scratch file only. No push or apply step.\n' > "$RUNNER_TEMP/evidence/checks.txt"
+      - id: evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: codex-scratch-patch
+          path: |
+            ${{ runner.temp }}/evidence/scratch.patch
+            ${{ runner.temp }}/evidence/checks.txt
+            ${{ runner.temp }}/evidence/worker-output.txt
+          if-no-files-found: error
+          retention-days: 3
+
+  report:
+    needs: [claim, patch]
+    if: needs.patch.result == 'success' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      issues: write
+    steps:
+      - name: Verify the artifact receipt from this run
+        env:
+          ARTIFACT_ID: ${{ needs.patch.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.patch.outputs.artifact_digest }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.patch.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/evidence
+      - name: Post a trusted patch receipt
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ISSUE: ${{ needs.claim.outputs.issue }}
+          BASE_COMMIT: ${{ needs.claim.outputs.base_commit }}
+          ARTIFACT_ID: ${{ needs.patch.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.patch.outputs.artifact_digest }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { createHash } from 'node:crypto';
+          import { readFileSync } from 'node:fs';
+          import { join } from 'node:path';
+          const { ISSUE, BASE_COMMIT, ARTIFACT_ID, ARTIFACT_DIGEST, RUNNER_TEMP, GITHUB_TOKEN, GITHUB_REPOSITORY, GITHUB_RUN_ID } = process.env;
+          const positiveId = value => /^[1-9]\d*$/.test(value ?? '');
+          if (GITHUB_REPOSITORY !== 'jzfarhat-jpg/step9-proof-scratch' || !positiveId(ISSUE) ||
+              !positiveId(GITHUB_RUN_ID) || !/^[0-9a-f]{40}$/.test(BASE_COMMIT) ||
+              !positiveId(ARTIFACT_ID) || !/^[0-9a-f]{64}$/.test(ARTIFACT_DIGEST)) process.exit(1);
+          const patch = readFileSync(join(RUNNER_TEMP, 'evidence', 'scratch.patch'));
+          if (patch.length > 1024) process.exit(1);
+          const patchText = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(patch);
+          const [header, mode, index, oldPath, newPath, hunk, ...lines] = patchText.split('\n');
+          const addedLines = /^@@ -0,0 \+1(?:,([1-9]\d*))? @@$/.exec(hunk ?? '');
+          if (header !== 'diff --git a/codex-worker-proof.txt b/codex-worker-proof.txt' ||
+              mode !== 'new file mode 100644' || !/^index 0{7,40}\.\.[0-9a-f]{7,40}$/.test(index ?? '') ||
+              oldPath !== '--- /dev/null' || newPath !== '+++ b/codex-worker-proof.txt' || !addedLines ||
+              lines.pop() !== '') process.exit(1);
+          const noFinalNewline = lines.at(-1) === '\\ No newline at end of file';
+          if (noFinalNewline) lines.pop();
+          const onlySafeAddedLines = lines.every(line => /^\+[\x20-\x7e]*$/.test(line) && !/[`@]/.test(line));
+          if (lines.length !== Number(addedLines[1] ?? 1) || !onlySafeAddedLines) process.exit(1);
+          const synthetic = lines.map(line => line.slice(1)).join('\n') + (noFinalNewline ? '' : '\n');
+          if (Buffer.byteLength(synthetic) < 1 || Buffer.byteLength(synthetic) > 128) process.exit(1);
+          const sha = createHash('sha256').update(patch).digest('hex');
+          const run = `https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}`;
+          const body = [
+            `Scratch proof · Base: ${BASE_COMMIT}`,
+            `Worker message (UNVERIFIED): worker-output.txt in [the artifact](${run}/artifacts/${ARTIFACT_ID}).`,
+            `Logs: [Actions run](${run}).`,
+            `Raw evidence: Artifact SHA-256: ${ARTIFACT_DIGEST}. Patch SHA-256: ${sha}.`,
+            '```diff',
+            patchText.slice(0, -1),
+            '```',
+          ].join('\n');
+          const response = await fetch(`https://api.github.com/repos/${GITHUB_REPOSITORY}/issues/${ISSUE}/comments`, {
+            method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
+            headers: { Authorization: `Bearer ${GITHUB_TOKEN}`, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json' },
+            body: JSON.stringify({ body }),
+          });
+          if (response.status !== 201) process.exit(1);
+          NODE
+
+  failure_report:
+    needs: [claim, patch, report]
+    if: >-
+      always() && needs.claim.result == 'success' && needs.claim.outputs.run_worker == 'true' &&
+      github.run_attempt == '1' && (needs.patch.result != 'success' || needs.report.result != 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      issues: write
+    steps:
+      - name: Post the bounded scratch failure receipt
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ISSUE: ${{ needs.claim.outputs.issue }}
+          BASE_COMMIT: ${{ needs.claim.outputs.base_commit }}
+          REFERENCE: ${{ needs.claim.outputs.reference }}
+          PATCH_RESULT: ${{ needs.patch.result }}
+          REPORT_RESULT: ${{ needs.report.result }}
+        run: |
+          node --input-type=module <<'NODE'
+          const { ISSUE, BASE_COMMIT, REFERENCE, PATCH_RESULT, REPORT_RESULT, GITHUB_TOKEN, GITHUB_REPOSITORY, GITHUB_RUN_ID } = process.env;
+          const outcomes = new Set(['success', 'failure', 'cancelled', 'skipped']);
+          if (GITHUB_REPOSITORY !== 'jzfarhat-jpg/step9-proof-scratch' || !/^[1-9]\d*$/.test(ISSUE ?? '') ||
+              !/^[1-9]\d*$/.test(GITHUB_RUN_ID ?? '') || !/^[0-9a-f]{40}$/.test(BASE_COMMIT) ||
+              !/^[A-Z0-9][A-Z0-9-]{5,79}$/.test(REFERENCE ?? '') || !outcomes.has(PATCH_RESULT) ||
+              !outcomes.has(REPORT_RESULT) || (PATCH_RESULT === 'success' && REPORT_RESULT === 'success')) process.exit(1);
+          const run = `https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}`;
+          const body = [
+            `Scratch proof did not complete. Ref: ${REFERENCE}.`,
+            `Run: ${run}`,
+            `Base: ${BASE_COMMIT}`,
+            `Patch: ${PATCH_RESULT}. Report: ${REPORT_RESULT}.`,
+            'The claimed pilot slot remains used.',
+          ].join('\n');
+          const response = await fetch(`https://api.github.com/repos/${GITHUB_REPOSITORY}/issues/${ISSUE}/comments`, {
+            method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
+            headers: { Authorization: `Bearer ${GITHUB_TOKEN}`, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json' },
+            body: JSON.stringify({ body }),
+          });
+          if (response.status !== 201) process.exit(1);
+          NODE
