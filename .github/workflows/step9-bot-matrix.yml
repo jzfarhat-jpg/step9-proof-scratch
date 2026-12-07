@@ -1,0 +1,58 @@
+# Step 9 scratch proof: run ONE bot-matrix mode in Actions instead of John's terminal (Heather GO in principle 815 7484362814).
+# Scratch repo step9-proof-scratch ONLY. workflow_dispatch only. One mode per run. Script pinned by SHA-256.
+# v0.2 (P9 R1 f2a5e2e7): BUILDER_BOT_PEM lives ONLY as a secret of Environment 'step9-bot', whose deployment-branch rule
+# allows main only; no repo-level secret. A dispatched branch copy cannot reach the key.
+name: step9 bot matrix (scratch proof)
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'One mode: c2 | c4 | b33 | regress | cs1prep | merge'
+        required: true
+        type: choice
+        options: [c2, c4, b33, regress, cs1prep, merge]
+      pr:
+        description: 'PR number (merge mode only, else leave empty)'
+        required: false
+        default: ''
+permissions: {}
+concurrency:
+  group: step9-bot-matrix
+  cancel-in-progress: false
+jobs:
+  run:
+    if: github.repository == 'jzfarhat-jpg/step9-proof-scratch' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && (github.actor == 'johnzfarhat-stack' || github.actor == 'jzfarhat-jpg')
+    runs-on: ubuntu-latest
+    environment: step9-bot
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Pin the script
+        run: |
+          echo "13233d97ba2aaad5ea1e482a735ffb9adb55bbc28efb0570805d32443ad317a3  step9/john-bot-matrix-v0.9.sh" > "$RUNNER_TEMP/pin"
+          sha256sum -c "$RUNNER_TEMP/pin"
+      - name: Check inputs
+        env:
+          MODE: ${{ inputs.mode }}
+          PRN: ${{ inputs.pr }}
+        run: |
+          case "$MODE" in c2|c4|b33|regress|cs1prep|merge) ;; *) echo "ABORT mode"; exit 1;; esac
+          if [ "$MODE" = merge ]; then [[ "$PRN" =~ ^[0-9]{1,6}$ ]] || { echo "ABORT pr"; exit 1; }; else [ -z "$PRN" ] || { echo "ABORT pr given for non-merge mode"; exit 1; }; fi
+      - name: Run one mode (key at step level only, removed on exit)
+        env:
+          MODE: ${{ inputs.mode }}
+          PR: ${{ inputs.pr }}
+          PEM: ${{ secrets.BUILDER_BOT_PEM }}
+        run: |
+          set -euo pipefail
+          umask 077
+          K="$RUNNER_TEMP/k.pem"
+          trap 'rm -f "$K"' EXIT
+          [ -n "$PEM" ] || { echo "ABORT no key"; exit 1; }
+          printf '%s\n' "$PEM" > "$K"
+          unset PEM
+          if [ "$MODE" = merge ]; then KEY="$K" PR="$PR" bash step9/john-bot-matrix-v0.9.sh merge; else KEY="$K" bash step9/john-bot-matrix-v0.9.sh "$MODE"; fi
